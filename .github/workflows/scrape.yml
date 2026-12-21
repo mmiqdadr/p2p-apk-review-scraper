@@ -1,0 +1,19 @@
+name: Scrape reviews
+on:
+  workflow_dispatch:
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install google-play-scraper pandas openpyxl xlsxwriter
+      - run: python main.py
+      - uses: actions/upload-artifact@v5
+        with:
+          name: reviews
+          path: reviews_all_apk.xlsx
