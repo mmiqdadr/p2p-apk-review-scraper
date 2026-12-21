@@ -1,19 +1,82 @@
-name: Scrape reviews
+# Simpan file ini di repo sebagai: .github/workflows/scrape.yml
+#
+# Alur:
+#   1. daftar : baca Updated_List_APK.xlsx, buat daftar APK
+#   2. scrape : satu job per APK (masing-masing punya jatah waktu sendiri)
+#   3. gabung : kumpulkan semua hasil menjadi satu reviews_all_apk.xlsx
+
+name: Scrape reviews (per APK)
+
 on:
   workflow_dispatch:
+    inputs:
+      max_reviews:
+        description: "Maks review per APK (kosongkan = ambil semua)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
-  scrape:
+  daftar:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install google-play-scraper pandas openpyxl xlsxwriter
-      - run: python main.py
-      - uses: actions/upload-artifact@v5
+      - id: list
+        run: echo "matrix=$(python main.py --list)" >> "$GITHUB_OUTPUT"
+
+  scrape:
+    needs: daftar
+    name: ${{ matrix.apk_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350          # batas GitHub 360 menit (6 jam)
+    strategy:
+      fail-fast: false            # satu APK gagal tidak membatalkan yang lain
+      max-parallel: 5             # berapa APK berjalan bersamaan
+      matrix: ${{ fromJson(needs.daftar.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install google-play-scraper pandas openpyxl xlsxwriter
+      - name: Scrape satu APK
+        env:
+          MAX_REVIEWS: ${{ inputs.max_reviews }}
+        # berhenti sendiri di menit ke-330 supaya sempat menyimpan hasil
+        run: python main.py --index ${{ matrix.idx }} --max-minutes 330 --max-reviews "$MAX_REVIEWS"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: part-${{ matrix.idx }}
+          path: parts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gabung:
+    needs: scrape
+    if: ${{ !cancelled() }}       # tetap jalan walau ada APK yang gagal
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install google-play-scraper pandas openpyxl xlsxwriter
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - run: python main.py --merge
+      - uses: actions/upload-artifact@v7
         with:
           name: reviews
           path: reviews_all_apk.xlsx
