@@ -24,12 +24,23 @@ Scrape review Google Play untuk banyak APK sekaligus yang ada di file Excel.
   - Kolom tambahan "apk_name"
   - Tanggal (at, replyAt) hanya YYYY-MM-DD
   - Jika satu APK gagal / tidak ada review → dilewati, lanjut ke APK berikutnya
+
+Mode terpisah (dipakai GitHub Actions, satu job per APK):
+    python main.py              -> seperti biasa, semua APK sekaligus
+    python main.py --list       -> cetak daftar APK (JSON) untuk matrix GitHub Actions
+    python main.py --index 3    -> scrape APK urutan ke-3 saja, simpan ke parts/part_3.csv
+    python main.py --merge      -> gabungkan semua parts/*.csv menjadi reviews_all_apk.xlsx
 """
 
 import sys
+import os
+import glob
+import json
 import time
 import re
 import math
+import socket
+import argparse
 from datetime import datetime
 
 import pandas as pd
@@ -54,6 +65,17 @@ MAX_REVIEWS_PER_APP = None   # None = ambil semua review yang tersedia untuk tia
 # Jeda antar request (supaya tidak terlalu agresif)
 RATE_LIMIT_SEC = 1.0
 
+# Batas waktu per APK dalam menit (None = tanpa batas).
+# Di GitHub Actions satu job maksimal 6 jam, jadi berhenti sebelum itu
+# dan simpan review yang sudah terkumpul.
+MAX_MINUTES_PER_APP = None
+
+# Berapa kali mencoba ulang kalau satu request gagal
+MAX_RETRY = 3
+
+# Folder hasil per APK untuk mode terpisah
+PARTS_DIR = "parts"
+
 # Nama kolom di Excel input
 COL_PLATFORM_NAME = "Nama Platform"
 COL_APP_ID = "Alamat APK  Android (com.xxx.xx)"
@@ -65,12 +87,15 @@ MAX_ROWS_PER_SHEET = 1_000_000
 
 DANGEROUS_PREFIX = ('=', '+', '-', '@')
 
+# Supaya request yang macet tidak menggantung selamanya
+socket.setdefaulttimeout(60)
+
 
 def normalize_text(val):
     """
     Bersihkan newline/tab berlebih dan lindungi dari formula injection Excel.
     """
-    if val is None:
+    if val is None or (isinstance(val, float) and math.isnan(val)):
         return None
     s = str(val)
     # hapus newline/tab berlebih
@@ -142,10 +167,12 @@ def fetch_reviews_for_app(app_id, apk_name,
                           country=COUNTRY,
                           batch=BATCH_SIZE,
                           max_reviews=MAX_REVIEWS_PER_APP,
-                          rate_limit=RATE_LIMIT_SEC):
+                          rate_limit=RATE_LIMIT_SEC,
+                          max_minutes=MAX_MINUTES_PER_APP):
     """
     Ambil review untuk satu APK.
-    Kalau error / tidak ada review → return [].
+    Kalau error di awal / tidak ada review → return [].
+    Kalau error atau kehabisan waktu di tengah jalan → return review yang sudah terkumpul.
     """
     print(f"\n=== Mulai scrape: {apk_name} ({app_id}) ===")
     sys.stdout.flush()
@@ -153,8 +180,15 @@ def fetch_reviews_for_app(app_id, apk_name,
     all_rows = []
     continuation_token = None
     fetched = 0
+    t_start = time.time()
 
     while True:
+        # berhenti kalau sudah melewati batas waktu
+        if max_minutes is not None and (time.time() - t_start) > max_minutes * 60:
+            print(f"[WAKTU HABIS] {apk_name} dihentikan setelah {max_minutes} menit. "
+                  f"Hanya {fetched} review TERBARU yang tersimpan (belum semua).")
+            break
+
         # hitung berapa review yang mau diambil di batch ini
         count = batch
         if max_reviews is not None:
@@ -163,19 +197,32 @@ def fetch_reviews_for_app(app_id, apk_name,
                 break
             count = min(count, remain)
 
-        try:
-            result, continuation_token = reviews(
-                app_id,
-                lang=lang,
-                country=country,
-                sort=Sort.NEWEST,
-                count=count,
-                continuation_token=continuation_token
-            )
-        except Exception as e:
-            print(f"[ERROR] Gagal mengambil review untuk {apk_name} ({app_id}): {e}")
-            print("-> Lewati APK ini dan lanjut ke berikutnya.")
-            return []
+        result = None
+        last_error = None
+        for attempt in range(1, MAX_RETRY + 1):
+            try:
+                result, continuation_token = reviews(
+                    app_id,
+                    lang=lang,
+                    country=country,
+                    sort=Sort.NEWEST,
+                    count=count,
+                    continuation_token=continuation_token
+                )
+                last_error = None
+                break
+            except Exception as e:
+                last_error = e
+                print(f"[ERROR] Percobaan {attempt}/{MAX_RETRY} gagal untuk {apk_name} ({app_id}): {e}")
+                if attempt < MAX_RETRY:
+                    time.sleep(10 * attempt)
+
+        if last_error is not None:
+            if fetched == 0:
+                print("-> Lewati APK ini dan lanjut ke berikutnya.")
+                return []
+            print(f"-> Berhenti di sini. {fetched} review yang sudah terkumpul tetap disimpan (belum semua).")
+            break
 
         if not result:
             if fetched == 0:
@@ -231,7 +278,8 @@ def save_to_xlsx(df, path):
 
     # normalisasi teks untuk kolom string
     for c in df.columns:
-        if pd.api.types.is_object_dtype(df[c].dtype):
+        # pandas versi 3 menyimpan teks sebagai dtype "str", bukan "object"
+        if pd.api.types.is_object_dtype(df[c].dtype) or pd.api.types.is_string_dtype(df[c].dtype):
             df[c] = df[c].map(normalize_text)
 
     # sort berdasarkan tanggal (kalau ada)
@@ -278,14 +326,131 @@ def save_to_xlsx(df, path):
     print(f"\nSelesai. Tersimpan {n_rows:,} baris ke file '{path}'.")
 
 
+def print_matrix(apk_pairs):
+    """
+    Cetak daftar APK sebagai JSON satu baris untuk matrix GitHub Actions.
+    """
+    include = [{"idx": i, "apk_name": apk_name} for i, (_, apk_name) in enumerate(apk_pairs)]
+    print(json.dumps({"include": include}, ensure_ascii=True))
+
+
+def scrape_one(apk_pairs, index, max_reviews, max_minutes):
+    """
+    Scrape satu APK saja (urutan ke-index di Excel) dan simpan ke parts/part_<index>.csv.
+    """
+    if index < 0 or index >= len(apk_pairs):
+        print(f"[FATAL] --index {index} di luar daftar (0 s.d. {len(apk_pairs) - 1}).")
+        sys.exit(1)
+
+    app_id, apk_name = apk_pairs[index]
+    rows = fetch_reviews_for_app(
+        app_id=app_id,
+        apk_name=apk_name,
+        lang=LANG,
+        country=COUNTRY,
+        batch=BATCH_SIZE,
+        max_reviews=max_reviews,
+        rate_limit=RATE_LIMIT_SEC,
+        max_minutes=max_minutes
+    )
+
+    if not rows:
+        print(f"-> Tidak ada review / gagal untuk {apk_name} ({app_id}). Tidak ada file yang disimpan.")
+        return
+
+    os.makedirs(PARTS_DIR, exist_ok=True)
+    out_path = os.path.join(PARTS_DIR, f"part_{index}.csv")
+    pd.DataFrame(rows).to_csv(out_path, index=False, encoding="utf-8")
+    print(f"Tersimpan {len(rows):,} baris ke '{out_path}'.")
+
+
+def merge_parts():
+    """
+    Gabungkan semua parts/*.csv, dedupe, lalu simpan ke Excel seperti biasa.
+    """
+    files = sorted(glob.glob(os.path.join(PARTS_DIR, "**", "part_*.csv"), recursive=True))
+    if not files:
+        print(f"[FATAL] Tidak ada file part_*.csv di folder '{PARTS_DIR}'.")
+        sys.exit(1)
+
+    print(f"Menggabungkan {len(files)} file dari '{PARTS_DIR}' ...")
+    frames = []
+    for f in files:
+        # dtype=str supaya reviewId dan version tidak berubah jadi angka
+        part = pd.read_csv(f, dtype=str, encoding="utf-8")
+        print(f"  - {os.path.basename(f)}: {len(part):,} baris")
+        frames.append(part)
+
+    df = pd.concat(frames, ignore_index=True)
+    for c in ("score", "thumbsUpCount"):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    df = dedupe_reviews(df)
+    save_to_xlsx(df, OUTPUT_FILE)
+
+
+def dedupe_reviews(df):
+    """
+    Deduplikasi (apk_name, reviewId) kalau memungkinkan.
+    """
+    if "reviewId" in df.columns:
+        subset = ["reviewId"]
+        if "apk_name" in df.columns:
+            subset = ["apk_name", "reviewId"]
+        before = len(df)
+        df = df.drop_duplicates(subset=subset)
+        after = len(df)
+        if after < before:
+            print(f"Dedupe: {before} -> {after} baris (berdasarkan {subset})")
+    return df
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Scrape review Google Play untuk banyak APK.")
+    parser.add_argument("--list", action="store_true",
+                        help="cetak daftar APK (JSON) untuk matrix GitHub Actions")
+    parser.add_argument("--index", type=int, default=None,
+                        help="scrape satu APK saja, urutan ke-N di Excel (mulai dari 0)")
+    parser.add_argument("--merge", action="store_true",
+                        help="gabungkan parts/*.csv menjadi satu Excel")
+    parser.add_argument("--max-reviews", default="",
+                        help="maks review per APK (kosong = pakai MAX_REVIEWS_PER_APP)")
+    parser.add_argument("--max-minutes", default="",
+                        help="batas waktu per APK dalam menit (kosong = pakai MAX_MINUTES_PER_APP)")
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
+    max_reviews = int(args.max_reviews) if str(args.max_reviews).strip() else MAX_REVIEWS_PER_APP
+    max_minutes = float(args.max_minutes) if str(args.max_minutes).strip() else MAX_MINUTES_PER_APP
+
+    if args.merge:
+        merge_parts()
+        return
+
+    if args.list:
+        # print "Ditemukan ..." dialihkan ke stderr supaya stdout hanya berisi JSON
+        stdout = sys.stdout
+        sys.stdout = sys.stderr
+        apk_pairs = load_apk_list_from_excel(APK_LIST_FILE)
+        sys.stdout = stdout
+        print_matrix(apk_pairs)
+        return
+
+    if args.index is not None:
+        apk_pairs = load_apk_list_from_excel(APK_LIST_FILE)
+        scrape_one(apk_pairs, args.index, max_reviews, max_minutes)
+        return
+
     print("=== CONFIG ===")
     print("Excel APK list :", APK_LIST_FILE)
     print("Output file    :", OUTPUT_FILE)
     print("Lang           :", LANG)
     print("Country        :", COUNTRY)
     print("Batch size     :", BATCH_SIZE)
-    print("Max per app    :", MAX_REVIEWS_PER_APP)
+    print("Max per app    :", max_reviews)
     print("Rate (sec)     :", RATE_LIMIT_SEC)
     print("Max rows/sheet :", MAX_ROWS_PER_SHEET)
     print("================\n")
@@ -302,8 +467,9 @@ def main():
             lang=LANG,
             country=COUNTRY,
             batch=BATCH_SIZE,
-            max_reviews=MAX_REVIEWS_PER_APP,
-            rate_limit=RATE_LIMIT_SEC
+            max_reviews=max_reviews,
+            rate_limit=RATE_LIMIT_SEC,
+            max_minutes=max_minutes
         )
 
         if not rows:
