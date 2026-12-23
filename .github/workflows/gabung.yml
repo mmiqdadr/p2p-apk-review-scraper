@@ -1,0 +1,41 @@
+# Simpan file ini di repo sebagai: .github/workflows/gabung.yml
+#
+# Menggabungkan hasil scrape dari run sebelumnya TANPA scrape ulang.
+# Dipakai kalau job "gabung" di scrape.yml gagal padahal semua job scrape sudah selesai.
+
+name: Gabung hasil scrape
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Run ID dari run scrape (angka di akhir alamat halaman run: .../actions/runs/ANGKA)"
+        required: true
+
+permissions:
+  contents: read
+  actions: read                   # supaya boleh mengambil artifact dari run lain
+
+jobs:
+  gabung:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install google-play-scraper pandas openpyxl xlsxwriter
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - run: python main.py --merge
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reviews
+          path: reviews_all_apk.xlsx
+          compression-level: 0    # file .xlsx sudah terkompresi
