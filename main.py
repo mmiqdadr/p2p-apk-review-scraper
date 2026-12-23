@@ -41,6 +41,8 @@ import re
 import math
 import socket
 import argparse
+import csv
+import sqlite3
 from datetime import datetime
 
 import pandas as pd
@@ -75,6 +77,21 @@ MAX_RETRY = 3
 
 # Folder hasil per APK untuk mode terpisah
 PARTS_DIR = "parts"
+
+# Urutan kolom di file output
+OUTPUT_COLS = [
+    "apk_name",
+    "reviewId",
+    "userName",
+    "score",
+    "text",
+    "at",
+    "replyText",
+    "replyAt",
+    "thumbsUpCount",
+    "version",
+]
+NUMERIC_COLS = ("score", "thumbsUpCount")
 
 # Nama kolom di Excel input
 COL_PLATFORM_NAME = "Nama Platform"
@@ -366,44 +383,132 @@ def scrape_one(apk_pairs, index, max_reviews, max_minutes):
 
 def merge_parts():
     """
-    Gabungkan semua parts/*.csv, dedupe, lalu simpan ke Excel seperti biasa.
+    Gabungkan semua parts/*.csv, dedupe, lalu simpan ke Excel.
+
+    Datanya bisa jutaan baris, jadi TIDAK dimuat ke memori sekaligus:
+    semua baris ditampung dulu di database SQLite sementara (di disk),
+    dedupe dan sort dikerjakan SQLite, lalu ditulis ke Excel baris demi baris.
     """
     files = sorted(glob.glob(os.path.join(PARTS_DIR, "**", "part_*.csv"), recursive=True))
     if not files:
         print(f"[FATAL] Tidak ada file part_*.csv di folder '{PARTS_DIR}'.")
         sys.exit(1)
 
+    db_path = os.path.join(PARTS_DIR, "_merge_tmp.sqlite")
+    if os.path.exists(db_path):
+        os.remove(db_path)
+    con = sqlite3.connect(db_path)
+    con.execute("PRAGMA journal_mode = OFF")
+    con.execute("PRAGMA synchronous = OFF")
+    col_defs = ", ".join(f'"{c}"' for c in OUTPUT_COLS)
+    con.execute(f"CREATE TABLE reviews ({col_defs})")
+    # dedupe (apk_name, reviewId): baris kembar ditolak saat dimasukkan
+    con.execute('CREATE UNIQUE INDEX idx_dedupe ON reviews ("apk_name", "reviewId")')
+    insert_sql = (f"INSERT OR IGNORE INTO reviews ({col_defs}) "
+                  f"VALUES ({', '.join('?' for _ in OUTPUT_COLS)})")
+
     print(f"Menggabungkan {len(files)} file dari '{PARTS_DIR}' ...")
-    frames = []
+    csv.field_size_limit(sys.maxsize)
+    total_read = 0
     for f in files:
-        # dtype=str supaya reviewId dan version tidak berubah jadi angka
-        part = pd.read_csv(f, dtype=str, encoding="utf-8")
-        print(f"  - {os.path.basename(f)}: {len(part):,} baris")
-        frames.append(part)
+        n_file = 0
+        batch = []
+        with open(f, "r", encoding="utf-8", newline="") as fh:
+            for row in csv.DictReader(fh):
+                batch.append(tuple(csv_value(c, row.get(c)) for c in OUTPUT_COLS))
+                n_file += 1
+                if len(batch) >= 50_000:
+                    con.executemany(insert_sql, batch)
+                    batch = []
+        if batch:
+            con.executemany(insert_sql, batch)
+        con.commit()
+        total_read += n_file
+        print(f"  - {os.path.basename(f)}: {n_file:,} baris")
+        sys.stdout.flush()
 
-    df = pd.concat(frames, ignore_index=True)
-    for c in ("score", "thumbsUpCount"):
-        if c in df.columns:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
+    n_rows = con.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
+    if n_rows < total_read:
+        print(f"Dedupe: {total_read} -> {n_rows} baris (berdasarkan ['apk_name', 'reviewId'])")
 
-    df = dedupe_reviews(df)
-    save_to_xlsx(df, OUTPUT_FILE)
+    # sort berdasarkan tanggal, terbaru dulu (sama seperti save_to_xlsx)
+    cursor = con.execute(f'SELECT {col_defs} FROM reviews ORDER BY "at" DESC, rowid')
+    save_rows_to_xlsx(cursor, n_rows, OUTPUT_FILE)
+
+    con.close()
+    os.remove(db_path)
 
 
-def dedupe_reviews(df):
+def csv_value(col, val):
     """
-    Deduplikasi (apk_name, reviewId) kalau memungkinkan.
+    Ubah nilai dari CSV: kosong -> None, score / thumbsUpCount -> angka.
     """
-    if "reviewId" in df.columns:
-        subset = ["reviewId"]
-        if "apk_name" in df.columns:
-            subset = ["apk_name", "reviewId"]
-        before = len(df)
-        df = df.drop_duplicates(subset=subset)
-        after = len(df)
-        if after < before:
-            print(f"Dedupe: {before} -> {after} baris (berdasarkan {subset})")
-    return df
+    if val is None or val == "":
+        return None
+    if col in NUMERIC_COLS:
+        try:
+            num = float(val)
+            return int(num) if num.is_integer() else num
+        except ValueError:
+            return val
+    return val
+
+
+def save_rows_to_xlsx(rows, n_rows, path):
+    """
+    Sama seperti save_to_xlsx, tetapi menulis baris demi baris (hemat memori).
+    rows = iterator berisi tuple dengan urutan kolom OUTPUT_COLS.
+    """
+    import xlsxwriter
+
+    n_sheets = max(1, math.ceil(n_rows / MAX_ROWS_PER_SHEET))
+    print(f"\nMenyimpan {n_rows:,} baris ke '{path}' dalam {n_sheets} sheet ...")
+    sys.stdout.flush()
+
+    # constant_memory: tiap baris langsung ditulis ke disk, tidak ditahan di memori
+    wb = xlsxwriter.Workbook(path, {
+        "constant_memory": True,
+        "strings_to_formulas": False,
+        "strings_to_urls": False,
+        "strings_to_numbers": False,
+    })
+    wb.use_zip64()
+    header_fmt = wb.add_format({"bold": True, "border": 1, "align": "center", "valign": "top"})
+    widths = [25, 22, 22, 8, 80, 14, 80, 14, 14, 14]
+
+    ws = None
+    row_in_sheet = 0
+    sheet_no = 0
+    written = 0
+    for row in rows:
+        if ws is None or row_in_sheet >= MAX_ROWS_PER_SHEET:
+            sheet_no += 1
+            sheet_name = "reviews" if n_sheets == 1 else f"reviews_{sheet_no}"
+            start = written + 1
+            end = min(written + MAX_ROWS_PER_SHEET, n_rows)
+            print(f"  - Sheet {sheet_name}: baris {start} s.d. {end}")
+            sys.stdout.flush()
+            ws = wb.add_worksheet(sheet_name)
+            for idx in range(len(OUTPUT_COLS)):
+                ws.set_column(idx, idx, widths[idx] if idx < len(widths) else 18)
+            for idx, col in enumerate(OUTPUT_COLS):
+                ws.write_string(0, idx, col, header_fmt)
+            row_in_sheet = 0
+
+        for idx, val in enumerate(row):
+            if val is None:
+                continue
+            if isinstance(val, (int, float)):
+                ws.write_number(row_in_sheet + 1, idx, val)
+            else:
+                text = normalize_text(val)
+                if text:
+                    ws.write_string(row_in_sheet + 1, idx, text)
+        row_in_sheet += 1
+        written += 1
+
+    wb.close()
+    print(f"\nSelesai. Tersimpan {written:,} baris ke file '{path}'.")
 
 
 def parse_args():
